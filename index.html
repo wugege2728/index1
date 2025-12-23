@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>魔法螺旋圣诞树 AR</title>
+    
+    <!-- MediaPipe 依赖 -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+        body {
+            margin: 0; padding: 0;
+            background-color: #000;
+            overflow: hidden;
+            font-family: 'PingFang SC', sans-serif;
+            touch-action: none;
+        }
+
+        #input_video { position: absolute; width: 1px; height: 1px; opacity: 0; z-index: -1; }
+        
+        #canvas-layer {
+            position: absolute; top: 0; left: 0;
+            width: 100%; height: 100%; z-index: 1;
+        }
+
+        /* 捏合查看大图的遮罩 */
+        #photo-overlay {
+            position: absolute; inset: 0;
+            z-index: 20;
+            pointer-events: none;
+            display: flex; justify-content: center; align-items: center;
+            background: radial-gradient(circle, rgba(0,0,0,0) 0%, rgba(0,0,0,0.8) 100%);
+            opacity: 0; transition: opacity 0.3s;
+        }
+
+        #photo-card-large {
+            width: 70vw; max-width: 400px;
+            padding: 12px; background: #fff;
+            border-radius: 12px;
+            box-shadow: 0 0 50px rgba(255, 215, 0, 0.8);
+            transform: scale(0.5);
+            transition: transform 0.4s cubic-bezier(0.34, 1.56, 0.64, 1);
+            opacity: 0;
+        }
+        #photo-card-large img { width: 100%; border-radius: 8px; display: block; }
+
+        /* UI */
+        #ui-layer { position: absolute; inset: 0; pointer-events: none; z-index: 100; }
+        
+        #music-btn {
+            position: absolute; top: 20px; right: 20px;
+            font-size: 24px; pointer-events: auto;
+            opacity: 0.7; cursor: pointer; text-shadow: 0 0 10px gold;
+        }
+
+        #status-bar {
+            position: absolute; bottom: 30px; width: 100%;
+            text-align: center; color: rgba(255,255,255,0.6);
+            font-size: 13px; text-shadow: 0 1px 2px #000;
+        }
+
+        #greeting-text {
+            position: absolute; top: 15%; width: 100%;
+            text-align: center; color: #fff;
+            font-size: 28px; font-weight: bold; font-style: italic;
+            text-shadow: 0 0 20px rgba(255,215,0,0.8);
+            opacity: 0; transition: opacity 1s;
+        }
+
+        /* 启动页 */
+        #start-screen {
+            position: absolute; inset: 0; background: #050505;
+            display: flex; flex-direction: column;
+            justify-content: center; align-items: center;
+            z-index: 200; color: #d4af37; transition: opacity 0.8s;
+            pointer-events: auto;
+        }
+        .btn {
+            margin-top: 30px; padding: 12px 40px;
+            border: 1px solid #d4af37; color: #d4af37;
+            background: rgba(212, 175, 55, 0.1);
+            border-radius: 30px; font-size: 16px; cursor: pointer;
+        }
+        .loader {
+            width: 40px; height: 40px;
+            border: 3px solid #333; border-top: 3px solid #d4af37;
+            border-radius: 50%; animation: spin 1s linear infinite;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+    </style>
+</head>
+<body>
+
+    <!-- 资源 -->
+    <video id="input_video" playsinline webkit-playsinline muted></video>
+    <audio id="bgm" loop>
+        <!-- 圣诞背景音乐 -->
+        <source src="https://cdn.pixabay.com/download/audio/2022/11/22/audio_febc508520.mp3?filename=christmas-magic-127137.mp3" type="audio/mp3">
+    </audio>
+
+    <!-- 场景 -->
+    <canvas id="canvas-layer"></canvas>
+    
+    <!-- 捏合特写层 -->
+    <div id="photo-overlay">
+        <div id="photo-card-large">
+            <img id="large-img" src="">
+        </div>
+    </div>
+
+    <!-- UI -->
+    <div id="ui-layer">
+        <div id="music-btn" onclick="toggleMusic()">🔇</div>
+        <div id="greeting-text">MERRY CHRISTMAS</div>
+        <div id="status-bar"></div>
+    </div>
+
+    <!-- 启动页 -->
+    <div id="start-screen">
+        <h1 style="letter-spacing:4px; text-shadow:0 0 15px gold">SPIRAL MAGIC</h1>
+        <div class="loader" id="loader"></div>
+        <div id="loading-msg" style="margin-top:10px; font-size:12px; opacity:0.7">正在加载 AI 与 魔法...</div>
+        <button class="btn" id="start-btn" onclick="startApp()" style="display:none">开启体验</button>
+        <p style="font-size:10px; opacity:0.4; margin-top:20px">需摄像头权限 · 推荐 Safari/Chrome</p>
+    </div>
+
+    <script>
+        // ================= 配置 =================
+        const config = {
+            particleCount: 1200,
+            snowCount: 200,
+            treeHeight: 380,
+            treeWidth: 160,
+            lerpSpeed: 0.08,        // 响应速度
+            spiralSpeed: 0.005,     // 螺旋旋转速度
+            
+            // 漂浮在空中的照片
+            photoList: [
+                "https://images.unsplash.com/photo-1543589077-47d81606c1bf?w=400&q=80", // 装饰
+                "https://images.unsplash.com/photo-1512389142860-9c449e58a543?w=400&q=80", // 礼物
+                "https://images.unsplash.com/photo-1511895426328-dc8714191300?w=400&q=80", // 雪林
+                "https://images.unsplash.com/photo-1482638588014-d99bb1911d02?w=400&q=80", // 聚会
+                "https://images.unsplash.com/photo-1576919228236-a097c32a58be?w=400&q=80"  // 狗狗
+            ],
+            greetings: ["Merry Christmas", "Magic Moments", "Let it Glow", "Winter Wonderland"]
+        };
+
+        // ================= 状态 =================
+        const state = {
+            dispersion: 0,        // 0=树, 1=螺旋扩散
+            targetDispersion: 0,
+            isPinching: false,
+            musicPlaying: false,
+            manualMode: false
+        };
+
+        let ctx, width, height;
+        let particles = [], snowflakes = [], floatPhotos = [];
+        let loadedImages = [];
+        let time = 0;
+        let hands, camera;
+
+        // ================= 类定义 =================
+
+        // 1. 粒子 (支持螺旋运动)
+        class Particle {
+            constructor() { this.reset(); this.x=this.tx; this.y=this.ty; this.z=this.tz; }
+            
+            reset() {
+                // 树形态
+                const h = config.treeHeight;
+                const y = (Math.random()-0.5)*h;
+                const r = ((y+h/2)/h) * config.treeWidth * Math.sqrt(Math.random());
+                const theta = Math.random()*Math.PI*2*12;
+                
+                this.tx = r * Math.cos(theta);
+                this.ty = y;
+                this.tz = r * Math.sin(theta);
+
+                // 螺旋形态参数
+                this.orbitR = 200 + Math.random()*400; // 轨道半径
+                this.orbitY = (Math.random()-0.5)*600; // 轨道高度
+                this.angleOffset = Math.random()*Math.PI*2;
+                this.speed = 1 + Math.random(); // 相对速度
+
+                this.color = `hsl(${45+Math.random()*10}, 100%, ${60+Math.random()*40}%)`;
+                this.size = Math.random()*2 + 1;
+            }
+
+            update(rotY) {
+                // 计算螺旋位置
+                // 角度随时间增加，形成旋转
+                const currentAngle = this.angleOffset + time * config.spiralSpeed * this.speed;
+                const sx = this.orbitR * Math.cos(currentAngle);
+                const sy = this.orbitY + Math.sin(time*0.02 + this.angleOffset)*50; // 上下浮动
+                const sz = this.orbitR * Math.sin(currentAngle);
+
+                // 插值：树 -> 螺旋
+                const d = state.dispersion;
+                const targetX = this.tx + (sx - this.tx) * d;
+                const targetY = this.ty + (sy - this.ty) * d;
+                const targetZ = this.tz + (sz - this.tz) * d;
+
+                this.x += (targetX - this.x) * config.lerpSpeed;
+                this.y += (targetY - this.y) * config.lerpSpeed;
+                this.z += (targetZ - this.z) * config.lerpSpeed;
+
+                // 3D 投影
+                // 注意：rotY 是整体摄像机的旋转，我们保留它增加动感
+                const cos = Math.cos(rotY), sin = Math.sin(rotY);
+                const rx = this.x * cos - this.z * sin;
+                const rz = this.z * cos + this.x * sin;
+                
+                const scale = 600 / (600 + rz + 400);
+
+                if (scale > 0) {
+                    const screenX = rx * scale + width/2;
+                    const screenY = this.y * scale + height/2;
+                    
+                    ctx.globalAlpha = 0.6 + 0.4*Math.sin(time*0.1 + this.angleOffset);
+                    ctx.fillStyle = this.color;
+                    
+                    // 扩散时粒子变大变亮
+                    const drawSize = this.size * scale * (1 + state.dispersion);
+                    
+                    if (state.dispersion > 0.5 && drawSize > 2) {
+                        ctx.shadowBlur = 10 * scale;
+                        ctx.shadowColor = this.color;
+                    } else {
+                        ctx.shadowBlur = 0;
+                    }
+                    
+                    ctx.beginPath();
+                    ctx.arc(screenX, screenY, drawSize, 0, Math.PI*2);
+                    ctx.fill();
+                }
+            }
+        }
+
+        // 2. 悬浮照片 (混在粒子中)
+        class FloatPhoto {
+            constructor(imgIndex) {
+                this.imgIndex = imgIndex;
+                this.reset();
+                this.x=0; this.y=0; this.z=0;
+            }
+
+            reset() {
+                // 螺旋参数 (比粒子更稀疏)
+                this.orbitR = 250 + Math.random()*300;
+                this.orbitY = (Math.random()-0.5)*400;
+                this.angleOffset = (Math.PI*2 / config.photoList.length) * this.imgIndex;
+            }
+
+            update(rotY) {
+                // 树形态：藏在中心 (0,0,0)
+                // 螺旋形态：旋转
+                const currentAngle = this.angleOffset + time * config.spiralSpeed * 0.8; // 比粒子慢一点
+                
+                const sx = this.orbitR * Math.cos(currentAngle);
+                const sy = this.orbitY + Math.sin(time*0.03)*30;
+                const sz = this.orbitR * Math.sin(currentAngle);
+
+                // 目标位置插值
+                const d = state.dispersion;
+                // 如果是树形态，全部吸入中心
+                const targetX = sx * d;
+                const targetY = sy * d;
+                const targetZ = sz * d;
+
+                this.x += (targetX - this.x) * config.lerpSpeed;
+                this.y += (targetY - this.y) * config.lerpSpeed;
+                this.z += (targetZ - this.z) * config.lerpSpeed;
+
+                // 投影
+                const cos = Math.cos(rotY), sin = Math.sin(rotY);
+                const rx = this.x * cos - this.z * sin;
+                const rz = this.z * cos + this.x * sin;
+                const scale = 600 / (600 + rz + 400);
+
+                // 保存深度用于排序
+                this.depth = rz;
+                this.scale = scale;
+                this.sx = rx * scale + width/2;
+                this.sy = this.y * scale + height/2;
+                this.visible = scale > 0;
+            }
+
+            draw() {
+                if (!this.visible) return;
+                // 透明度随扩散程度变化，树形态时完全隐藏
+                if (state.dispersion < 0.1) return;
+                
+                const img = loadedImages[this.imgIndex % loadedImages.length];
+                if (!img) return;
+
+                const size = 120 * this.scale;
+                const alpha = state.dispersion; // 越扩散越清晰
+
+                ctx.save();
+                ctx.globalAlpha = alpha;
+                
+                // 拍立得风格白边
+                const pad = 8 * this.scale;
+                ctx.translate(this.sx, this.sy);
+                // 随位置轻微摇摆
+                ctx.rotate(Math.sin(time*0.05 + this.imgIndex)*0.1);
+                
+                ctx.fillStyle = "#fff";
+                ctx.shadowBlur = 15 * this.scale;
+                ctx.shadowColor = "rgba(255,215,0,0.3)";
+                ctx.fillRect(-size/2 - pad, -size/2 - pad, size + pad*2, size + pad*2 + 10*this.scale);
+                
+                ctx.drawImage(img, -size/2, -size/2, size, size);
+                
+                ctx.restore();
+            }
+        }
+
+        // 3. 雪花
+        class Snowflake {
+            constructor() { this.reset(true); }
+            reset(randY) {
+                this.x = (Math.random()-0.5)*2000;
+                this.y = randY ? (Math.random()-0.5)*2000 : -1000;
+                this.z = (Math.random()-0.5)*1000;
+                this.spd = 1+Math.random()*2;
+            }
+            update() {
+                this.y += this.spd;
+                if(this.y > 1000) this.reset(false);
+                
+                const scale = 600 / (600 + this.z + 800);
+                if(scale>0) {
+                    ctx.globalAlpha = 0.4;
+                    ctx.fillStyle = "#fff";
+                    ctx.beginPath();
+                    ctx.arc(this.x*scale+width/2, this.y*scale+height/2, 2*scale, 0, Math.PI*2);
+                    ctx.fill();
+                }
+            }
+        }
+
+        // ================= 主逻辑 =================
+
+        function startApp() {
+            document.getElementById('start-screen').style.opacity = 0;
+            setTimeout(() => document.getElementById('start-screen').remove(), 800);
+            
+            const cvs = document.getElementById('canvas-layer');
+            ctx = cvs.getContext('2d');
+            resize(); window.addEventListener('resize', resize);
+            
+            // 初始化对象
+            initScene();
+            
+            // 启动循环
+            animate();
+            
+            // 尝试播放音乐
+            toggleMusic();
+        }
+
+        function initScene() {
+            // 预加载图片
+            config.photoList.forEach(url => {
+                const img = new Image(); img.src = url; img.crossOrigin="Anonymous";
+                loadedImages.push(img);
+            });
+
+            // 创建粒子和照片
+            particles = [];
+            for(let i=0; i<config.particleCount; i++) particles.push(new Particle());
+            
+            floatPhotos = [];
+            for(let i=0; i<config.photoList.length; i++) floatPhotos.push(new FloatPhoto(i));
+            
+            snowflakes = [];
+            for(let i=0; i<config.snowCount; i++) snowflakes.push(new Snowflake());
+        }
+
+        function animate() {
+            ctx.clearRect(0, 0, width, height);
+            time++;
+            const rotY = time * 0.002; // 摄像机缓慢自转
+
+            // 1. 雪花背景
+            snowflakes.forEach(s => s.update());
+
+            // 2. 更新位置
+            state.dispersion += (state.targetDispersion - state.dispersion) * 0.05;
+            
+            particles.forEach(p => p.update(rotY));
+            floatPhotos.forEach(p => p.update(rotY));
+
+            // 3. 渲染顺序：粒子 -> 照片 (简单的Painter算法，照片在粒子中间)
+            // 开启发光混合
+            ctx.globalCompositeOperation = 'lighter';
+            particles.forEach(p => p.draw ? p.draw() : null); // Particle draw logic is inside update for perf
+            // 粒子由于上面逻辑合一了，这里不单独draw。修改Particle.update内含draw。
+
+            // 渲染照片 (排序后)
+            ctx.globalCompositeOperation = 'source-over';
+            floatPhotos.sort((a,b) => b.depth - a.depth);
+            floatPhotos.forEach(p => p.draw());
+
+            // 4. 树顶星星 (只在树形态)
+            if (state.dispersion < 0.3 && !state.isPinching) {
+                drawStar();
+            }
+
+            // 5. 随机祝福语
+            if (state.dispersion > 0.8 && time % 200 === 0) {
+                const txt = config.greetings[Math.floor(Math.random()*config.greetings.length)];
+                document.getElementById('greeting-text').innerText = txt;
+                document.getElementById('greeting-text').style.opacity = 1;
+            } else if (state.dispersion < 0.2) {
+                document.getElementById('greeting-text').style.opacity = 0;
+            }
+
+            requestAnimationFrame(animate);
+        }
+
+        function drawStar() {
+            const y = -config.treeHeight/2 - 20;
+            const sc = 600/1000;
+            const sx = width/2, sy = y*sc + height/2;
+            
+            const g = ctx.createRadialGradient(sx, sy, 0, sx, sy, 30);
+            g.addColorStop(0, "rgba(255,255,255,1)");
+            g.addColorStop(0.5, "gold");
+            g.addColorStop(1, "transparent");
+            ctx.fillStyle = g;
+            ctx.beginPath(); ctx.arc(sx, sy, 30, 0, Math.PI*2); ctx.fill();
+        }
+
+        function resize() {
+            width = canvas.width = window.innerWidth;
+            height = canvas.height = window.innerHeight;
+        }
+
+        // ================= 交互 =================
+
+        // 捏合看大图
+        function togglePinchView(show) {
+            if (show === state.isPinching) return;
+            state.isPinching = show;
+
+            const overlay = document.getElementById('photo-overlay');
+            const card = document.getElementById('photo-card-large');
+            const img = document.getElementById('large-img');
+
+            if (show) {
+                // 随机选一张
+                const url = config.photoList[Math.floor(Math.random()*config.photoList.length)];
+                img.src = url;
+                overlay.style.opacity = 1;
+                card.style.opacity = 1;
+                card.style.transform = "scale(1)";
+                document.getElementById('status-bar').innerText = "✨ 美好的回忆...";
+            } else {
+                overlay.style.opacity = 0;
+                card.style.opacity = 0;
+                card.style.transform = "scale(0.5)";
+                updateStatusText();
+            }
+        }
+
+        function updateStatusText() {
+            const txt = state.manualMode 
+                ? "按住屏幕: 螺旋扩散 | 双击: 查看特写" 
+                : "🖐 张手: 螺旋扩散 | ✊ 握拳: 复原 | 👌 捏合: 特写";
+            document.getElementById('status-bar').innerText = txt;
+        }
+
+        function toggleMusic() {
+            const audio = document.getElementById('bgm');
+            const btn = document.getElementById('music-btn');
+            if (audio.paused) {
+                audio.play(); btn.innerText = "🎵"; btn.style.opacity=1;
+            } else {
+                audio.pause(); btn.innerText = "🔇"; btn.style.opacity=0.7;
+            }
+        }
+
+        // ================= MediaPipe & Manual =================
+
+        async function initAI() {
+            try {
+                if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error("No Cam");
+
+                hands = new Hands({locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`});
+                hands.setOptions({maxNumHands: 2, modelComplexity: 0, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5});
+                
+                hands.onResults(res => {
+                    let pinch = false, open = false;
+                    if(res.multiHandLandmarks) {
+                        for(const lm of res.multiHandLandmarks) {
+                            // Pinch: 4-8 distance
+                            const pd = Math.hypot(lm[4].x-lm[8].x, lm[4].y-lm[8].y);
+                            if(pd < 0.05) pinch = true;
+
+                            // Open: Tips vs Wrist
+                            const wrist = lm[0];
+                            let fingers = 0;
+                            [8,12,16,20].forEach((t,i) => {
+                                const b = [5,9,13,17][i];
+                                const dt = Math.hypot(lm[t].x-wrist.x, lm[t].y-wrist.y);
+                                const db = Math.hypot(lm[b].x-wrist.x, lm[b].y-wrist.y);
+                                if(dt > db * 1.5) fingers++;
+                            });
+                            if(fingers >= 3) open = true;
+                        }
+                    }
+
+                    if(pinch) togglePinchView(true);
+                    else {
+                        togglePinchView(false);
+                        state.targetDispersion = open ? 1 : 0;
+                    }
+                });
+
+                camera = new Camera(document.getElementById('input_video'), {
+                    onFrame: async () => await hands.send({image: document.getElementById('input_video')}),
+                    width: 640, height: 480
+                });
+                await camera.start();
+                
+                document.getElementById('loading-msg').style.display='none';
+                document.getElementById('start-btn').style.display='block';
+                document.getElementById('loader').style.display='none';
+                updateStatusText();
+
+            } catch(e) {
+                console.log("Cam Error, switching to manual", e);
+                state.manualMode = true;
+                enableManual();
+            }
+        }
+
+        function enableManual() {
+            document.getElementById('loading-msg').innerHTML = "<span style='color:orange'>未检测到摄像头，已切换至触控模式</span>";
+            document.getElementById('loader').style.display='none';
+            document.getElementById('start-btn').style.display='block';
+            
+            // 触摸/鼠标交互
+            const activate = () => state.targetDispersion = 1;
+            const deactivate = () => state.targetDispersion = 0;
+            
+            document.addEventListener('mousedown', activate);
+            document.addEventListener('mouseup', deactivate);
+            document.addEventListener('touchstart', (e) => {
+                 if(e.target.id === 'music-btn') return;
+                 activate();
+            });
+            document.addEventListener('touchend', deactivate);
+            document.addEventListener('dblclick', () => togglePinchView(!state.isPinching));
+            
+            updateStatusText();
+        }
+
+        // 启动
+        initAI();
+
+    </script>
+</body>
+</html>
